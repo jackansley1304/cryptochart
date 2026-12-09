@@ -11,7 +11,17 @@
 :root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--ink:#e6edf3;--dim:#8b949e;--up:#26a69a;--dn:#ef5350;--acc:#f0b90b}
 *{box-sizing:border-box;min-width:0}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.4 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;overflow:hidden}
-#app{display:grid;grid-template-rows:auto auto 1fr auto auto;height:100%;padding-top:env(safe-area-inset-top)}
+#app{display:flex;flex-direction:column;height:100%;padding-top:env(safe-area-inset-top)}
+#app>*{flex:none}
+#tools.hide{display:none}
+#tools button[data-a]{color:var(--ink)}
+#draw{position:absolute;left:0;top:0;z-index:3;pointer-events:none}
+#selbar{position:absolute;bottom:44px;left:50%;transform:translateX(-50%);z-index:5;display:none;gap:6px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 8px;box-shadow:0 4px 16px rgba(0,0,0,.4)}
+#selbar.show{display:flex}
+#selbar .sw{width:26px;height:26px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
+#selbar .sw.on{border-color:#fff}
+#selbar .tb{background:none;border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+#selbar .del{color:var(--dn)}
 header{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line)}
 #sym{font-weight:700;font-size:17px;background:none;border:0;color:var(--ink);padding:6px 4px;cursor:pointer}
 #px{font-variant-numeric:tabular-nums;font-size:17px;font-weight:600}
@@ -25,8 +35,9 @@ header{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:
 #ranges{border-bottom:0;border-top:1px solid var(--line)}
 .gd{flex:none;display:flex;align-items:center;gap:6px;color:var(--dim);padding-left:4px}
 .gd input{background:var(--panel);border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:5px 6px;font-size:16px;color-scheme:dark}
-#charts{display:grid;grid-template-rows:1fr auto;position:relative}
+#app>#charts{flex:1;min-height:0;display:grid;grid-template-rows:1fr auto;position:relative}
 #main,#rsi{position:relative}
+#main{touch-action:none}
 #rsi{height:110px;border-top:1px solid var(--line)}
 #rsi.hide{display:none}
 #tag{position:absolute;right:0;top:0;z-index:3;display:none;align-items:flex-start;gap:4px;pointer-events:none;transform:translateY(-11px)}
@@ -68,14 +79,16 @@ footer button{flex:1;background:none;border:0;color:var(--dim);padding:12px;font
     <span id="dot" title="Live connection"></span>
   </header>
   <div class="bar" id="tfs"></div>
+  <div class="bar hide" id="tools"></div>
   <div id="charts">
-    <div id="main"><div id="legend"></div><div id="tag"><span id="tagSym"></span><span id="tagBox"><b id="tagPx"></b><span id="tagCd"></span></span></div></div>
+    <div id="main"><canvas id="draw"></canvas><div id="selbar"></div><div id="legend"></div><div id="tag"><span id="tagSym"></span><span id="tagBox"><b id="tagPx"></b><span id="tagCd"></span></span></div></div>
     <div id="rsi"></div>
     <div id="msg"></div>
   </div>
   <div class="bar" id="ranges"><span class="sep"></span><label class="gd">Go to date <input type="date" id="goDate"></label></div>
   <footer>
     <button id="openWl">☰ Watchlist</button>
+    <button id="drawBtn">✎ Draw</button>
     <button id="fit">⤢ Reset view</button>
   </footer>
 </div>
@@ -403,6 +416,294 @@ function updateTag(){
   tag.classList.add('show');
 }
 setInterval(updateTag, 250);
+
+/* ---------- drawing tools ---------- */
+// Drawings are stored as {t: unix seconds, p: price} points so they stay put when you zoom,
+// scroll, change timeframe or load more history.
+const TOOLS = [['trend','Trend line'],['ray','Ray'],['hline','Horizontal line'],['hray','Horizontal ray'],['vline','Vertical line'],['rect','Rectangle'],['fib','Fib retracement'],['measure','Measure'],['text','Text']];
+const ONE_PT = {hline:1, hray:1, vline:1, text:1};
+const COLORS = ['#2962ff','#f0b90b','#26a69a','#ef5350','#d2a8ff','#e6edf3'];
+const FIB = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
+const ts = chart.timeScale(), main = $('main'), cv = $('draw'), ctx = cv.getContext('2d');
+let tool = null, keep = false, magnet = store.get('magnet', true);
+let drawings = [], sel = null, hist = [], draft = null, drag = null, engaged = false;
+let dSym = null, dirty = true, sig = '';
+const curColor = () => store.get('dcolor', COLORS[0]);
+const saveDrawings = () => store.set('draw_' + sym, drawings);
+const snapshot = () => { hist.push(JSON.stringify(drawings)); if (hist.length > 60) hist.shift(); };
+
+// time <-> logical bar index (fractional, works past the last candle too)
+function tToL(t){
+  const n = candles.length, s = tfSec(tf);
+  if (t <= candles[0].time) return (t - candles[0].time) / s;
+  if (t >= candles[n-1].time) return n - 1 + (t - candles[n-1].time) / s;
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1){ const m = (lo + hi) >> 1; if (candles[m].time <= t) lo = m; else hi = m; }
+  return lo + (t - candles[lo].time) / (candles[hi].time - candles[lo].time);
+}
+function lToT(l){
+  const n = candles.length, s = tfSec(tf);
+  if (l <= 0) return candles[0].time + l * s;
+  if (l >= n - 1) return candles[n-1].time + (l - (n - 1)) * s;
+  const i = Math.floor(l); return candles[i].time + (l - i) * (candles[i+1].time - candles[i].time);
+}
+const xy = q => ({x: ts.logicalToCoordinate(tToL(q.t)), y: cs.priceToCoordinate(q.p)});
+function pt(x, y){
+  const l = ts.coordinateToLogical(x);
+  let t = lToT(l), p = cs.coordinateToPrice(y);
+  if (magnet){
+    const i = Math.round(l), c = candles[i];
+    if (c){
+      let best = p, bd = Infinity;
+      for (const v of [c.open, c.high, c.low, c.close]){ const d = Math.abs(cs.priceToCoordinate(v) - y); if (d < bd){ bd = d; best = v; } }
+      if (bd < 40){ t = c.time; p = best; }
+    }
+  }
+  return {t, p};
+}
+const pane = () => ({w: main.clientWidth - chart.priceScale('right').width(), h: main.clientHeight - ts.height()});
+
+/* rendering */
+function seg(x1, y1, x2, y2){ ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+function tagAt(txt, x, y, col, right){
+  ctx.font = '11px -apple-system,system-ui,sans-serif';
+  const m = ctx.measureText(txt).width + 8, bx = right ? x - m : x;
+  ctx.fillStyle = col; ctx.fillRect(bx, y - 8, m, 16);
+  ctx.fillStyle = '#fff'; ctx.fillText(txt, bx + 4, y + 4);
+}
+function textBox(d){ ctx.font = '600 14px -apple-system,system-ui,sans-serif'; return ctx.measureText(d.text || '').width; }
+function drawOne(d, w, h, active){
+  const A = xy(d.a), B = d.b ? xy(d.b) : null, c = d.color;
+  if (A.y == null || A.x == null || (B && (B.x == null || B.y == null))) return;
+  ctx.strokeStyle = c; ctx.lineWidth = active ? 2 : 1.5;
+  switch (d.type){
+    case 'trend': seg(A.x, A.y, B.x, B.y); break;
+    case 'ray': { const dx = B.x - A.x, dy = B.y - A.y, L = Math.hypot(dx, dy) || 1; seg(A.x, A.y, A.x + dx / L * 1e4, A.y + dy / L * 1e4); break; }
+    case 'hline': seg(0, A.y, w, A.y); tagAt(fmt(d.a.p), w, A.y, c, true); break;
+    case 'hray': seg(A.x, A.y, w, A.y); tagAt(fmt(d.a.p), w, A.y, c, true); break;
+    case 'vline': seg(A.x, 0, A.x, h); break;
+    case 'rect': {
+      ctx.globalAlpha = .15; ctx.fillStyle = c; ctx.fillRect(A.x, A.y, B.x - A.x, B.y - A.y);
+      ctx.globalAlpha = 1; ctx.strokeRect(A.x, A.y, B.x - A.x, B.y - A.y); break;
+    }
+    case 'fib': {
+      const x1 = Math.min(A.x, B.x), x2 = Math.max(A.x, B.x);
+      let prevY = null;
+      FIB.forEach((f, i) => {
+        const p = d.b.p + (d.a.p - d.b.p) * f, y = cs.priceToCoordinate(p);
+        if (y == null) return;
+        if (prevY != null){ ctx.globalAlpha = i % 2 ? .07 : .12; ctx.fillStyle = c; ctx.fillRect(x1, prevY, x2 - x1, y - prevY); ctx.globalAlpha = 1; }
+        seg(x1, y, x2, y);
+        ctx.font = '11px -apple-system,system-ui,sans-serif'; ctx.fillStyle = c;
+        ctx.fillText(`${f}  (${fmt(p)})`, x1 + 4, y - 4);
+        prevY = y;
+      });
+      ctx.setLineDash([4, 4]); seg(A.x, A.y, B.x, B.y); ctx.setLineDash([]);
+      break;
+    }
+    case 'measure': {
+      const upM = d.b.p >= d.a.p, col = upM ? '#26a69a' : '#ef5350';
+      ctx.globalAlpha = .2; ctx.fillStyle = col; ctx.fillRect(A.x, A.y, B.x - A.x, B.y - A.y); ctx.globalAlpha = 1;
+      ctx.strokeStyle = col; seg((A.x + B.x) / 2, A.y, (A.x + B.x) / 2, B.y); seg(A.x, (A.y + B.y) / 2, B.x, (A.y + B.y) / 2);
+      const diff = d.b.p - d.a.p, pc = diff / d.a.p * 100, bars = Math.round(tToL(d.b.t) - tToL(d.a.t));
+      const txt = `${diff >= 0 ? '+' : ''}${fmt(diff)} (${pc >= 0 ? '+' : ''}${pc.toFixed(2)}%)  ${bars} bars`;
+      ctx.font = '11px -apple-system,system-ui,sans-serif';
+      const m = ctx.measureText(txt).width + 10;
+      tagAt(txt, (A.x + B.x) / 2 - m / 2, upM ? Math.min(A.y, B.y) - 14 : Math.max(A.y, B.y) + 14, col);
+      break;
+    }
+    case 'text': {
+      ctx.font = '600 14px -apple-system,system-ui,sans-serif'; ctx.fillStyle = c; ctx.fillText(d.text, A.x, A.y);
+      if (active){ ctx.setLineDash([3, 3]); ctx.strokeRect(A.x - 4, A.y - 17, textBox(d) + 8, 22); ctx.setLineDash([]); }
+      break;
+    }
+  }
+  if (active && d.type !== 'text'){
+    for (const P of B ? [A, B] : [A]){
+      ctx.beginPath(); ctx.arc(P.x, P.y, 6, 0, 7); ctx.fillStyle = '#0d1117'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = c; ctx.stroke();
+    }
+  }
+}
+function render(){
+  const {w, h} = pane(), dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)){
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  if (!candles.length) return;
+  for (const d of drawings) drawOne(d, w, h, d === sel);
+  if (draft) drawOne(draft, w, h, true);
+}
+function loop(){
+  if (dSym !== sym){ dSym = sym; drawings = store.get('draw_' + sym, []); sel = null; hist = []; draft = null; showSel(); dirty = true; }
+  if (candles.length){
+    const r = ts.getVisibleLogicalRange(), {w, h} = pane();
+    const s = [r && r.from, r && r.to, w, h, cs.priceToCoordinate(candles[0].close), cs.priceToCoordinate(candles[candles.length-1].close), candles.length, tf].join();
+    if (dirty || s !== sig){ sig = s; dirty = false; render(); }
+  }
+  requestAnimationFrame(loop);
+}
+
+/* hit testing */
+function distSeg(px, py, x1, y1, x2, y2){
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy;
+  const k = L ? Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / L)) : 0;
+  return Math.hypot(px - (x1 + k * dx), py - (y1 + k * dy));
+}
+const inBox = (x, y, A, B, pad) => x >= Math.min(A.x, B.x) - pad && x <= Math.max(A.x, B.x) + pad && y >= Math.min(A.y, B.y) - pad && y <= Math.max(A.y, B.y) + pad;
+function hit(x, y){
+  const R = 14;
+  if (sel){
+    const A = xy(sel.a), B = sel.b ? xy(sel.b) : null;
+    if (sel.type !== 'text'){
+      if (Math.hypot(x - A.x, y - A.y) < R + 6) return {d: sel, h: 'a'};
+      if (B && Math.hypot(x - B.x, y - B.y) < R + 6) return {d: sel, h: 'b'};
+    }
+  }
+  for (let i = drawings.length - 1; i >= 0; i--){
+    const d = drawings[i], A = xy(d.a), B = d.b ? xy(d.b) : null;
+    if (A.x == null || A.y == null) continue;
+    let ok = false;
+    switch (d.type){
+      case 'trend': ok = distSeg(x, y, A.x, A.y, B.x, B.y) < R; break;
+      case 'ray': { const dx = B.x - A.x, dy = B.y - A.y, L = Math.hypot(dx, dy) || 1; ok = distSeg(x, y, A.x, A.y, A.x + dx / L * 1e4, A.y + dy / L * 1e4) < R; break; }
+      case 'hline': ok = Math.abs(y - A.y) < R; break;
+      case 'hray': ok = x > A.x - R && Math.abs(y - A.y) < R; break;
+      case 'vline': ok = Math.abs(x - A.x) < R; break;
+      case 'rect': case 'measure': case 'fib': ok = inBox(x, y, A, B, 6); break;
+      case 'text': ok = x > A.x - 6 && x < A.x + textBox(d) + 6 && y > A.y - 20 && y < A.y + 8; break;
+    }
+    if (ok) return {d, h: 'body'};
+  }
+  return null;
+}
+
+/* pointer handling — we only take the gesture when drawing or touching a drawing;
+   everything else goes to the chart for normal panning and zooming */
+const rel = e => { const r = main.getBoundingClientRect(); return {x: e.clientX - r.left, y: e.clientY - r.top}; };
+function engage(v){ engaged = v; chart.applyOptions({handleScroll: !v, handleScale: !v}); }
+function commit(d){
+  snapshot(); drawings.push(d); saveDrawings();
+  draft = null; drag = null; sel = d;
+  if (!keep) setTool(null);
+  showSel(); dirty = true;
+}
+main.addEventListener('pointerdown', e => {
+  if (e.target.closest('#selbar') || !candles.length) return;
+  const p = rel(e), {w, h} = pane();
+  if (p.x > w || p.y > h) return;
+  if (tool){
+    e.stopPropagation(); e.preventDefault(); engage(true);
+    const P = pt(p.x, p.y);
+    if (draft && draft.wait){ delete draft.wait; draft.b = P; drag = {mode: 'second'}; dirty = true; return; }
+    if (ONE_PT[tool]){
+      const d = {type: tool, a: P, color: curColor()};
+      if (tool === 'text'){
+        engage(false);
+        let t = null; try { t = prompt('Text'); } catch(x){}
+        if (!t) return;
+        d.text = t;
+      }
+      commit(d); return;
+    }
+    draft = {type: tool, a: P, b: {...P}, color: curColor()};
+    drag = {mode: 'new', x: p.x, y: p.y}; dirty = true; return;
+  }
+  const hh = hit(p.x, p.y);
+  if (hh){
+    e.stopPropagation(); e.preventDefault(); engage(true);
+    sel = hh.d; snapshot();
+    drag = {mode: hh.h, x: p.x, y: p.y, a: {...sel.a}, b: sel.b ? {...sel.b} : null, moved: false};
+    showSel(); dirty = true;
+  } else if (sel){ sel = null; showSel(); dirty = true; }
+}, true);
+
+window.addEventListener('pointermove', e => {
+  const p = rel(e);
+  if (draft && draft.wait && e.pointerType === 'mouse'){ draft.b = pt(p.x, p.y); dirty = true; return; }   // desktop hover preview
+  if (!engaged) return;
+  e.stopPropagation();
+  if (draft){ draft.b = pt(p.x, p.y); dirty = true; return; }
+  if (drag && sel){
+    drag.moved = true;
+    if (drag.mode === 'body'){
+      const dl = ts.coordinateToLogical(p.x) - ts.coordinateToLogical(drag.x);
+      const dp = cs.coordinateToPrice(p.y) - cs.coordinateToPrice(drag.y);
+      const mv = q => ({t: lToT(tToL(q.t) + dl), p: q.p + dp});
+      sel.a = mv(drag.a); if (drag.b) sel.b = mv(drag.b);
+    } else sel[drag.mode] = pt(p.x, p.y);
+    dirty = true;
+  }
+}, true);
+function endPointer(e){
+  if (!engaged) return;
+  const p = rel(e);
+  if (draft && drag){
+    if (drag.mode === 'new' && Math.hypot(p.x - drag.x, p.y - drag.y) < 8) draft.wait = true;   // tapped: wait for second tap
+    else commit(draft);
+  } else if (drag && sel){
+    if (drag.moved) saveDrawings(); else hist.pop();
+  }
+  drag = null; engage(false); dirty = true;
+}
+window.addEventListener('pointerup', endPointer, true);
+window.addEventListener('pointercancel', endPointer, true);
+// keep the chart from seeing touches/clicks that belong to a drawing gesture
+for (const ev of ['touchstart', 'touchmove', 'mousedown', 'mousemove'])
+  main.addEventListener(ev, e => { if (engaged){ e.stopPropagation(); if (e.cancelable) e.preventDefault(); } }, {capture: true, passive: false});
+
+/* toolbar + selection bar */
+function setTool(k){
+  tool = k; draft = null;
+  if (k){ sel = null; showSel(); }
+  main.style.cursor = k ? 'crosshair' : '';
+  renderTools(); dirty = true;
+}
+function renderTools(){
+  $('tools').innerHTML = TOOLS.map(([k, l]) => `<button data-t="${k}" class="${tool === k ? 'on' : ''}">${l}</button>`).join('')
+    + '<span class="sep"></span>'
+    + `<button data-a="magnet" class="${magnet ? 'on' : ''}">Magnet</button>`
+    + `<button data-a="keep" class="${keep ? 'on' : ''}">Stay in tool</button>`
+    + '<button data-a="undo">Undo</button><button data-a="clear">Clear all</button>';
+}
+$('tools').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.t) return setTool(tool === b.dataset.t ? null : b.dataset.t);
+  const a = b.dataset.a;
+  if (a === 'magnet'){ magnet = !magnet; store.set('magnet', magnet); }
+  if (a === 'keep') keep = !keep;
+  if (a === 'undo' && hist.length){ drawings = JSON.parse(hist.pop()); sel = null; saveDrawings(); showSel(); }
+  if (a === 'clear' && drawings.length){ snapshot(); drawings = []; sel = null; saveDrawings(); showSel(); }
+  renderTools(); dirty = true;
+};
+function showSel(){
+  const bar = $('selbar');
+  if (!sel){ bar.classList.remove('show'); return; }
+  bar.innerHTML = COLORS.map(c => `<button class="sw ${sel.color === c ? 'on' : ''}" data-c="${c}" style="background:${c}" aria-label="Colour"></button>`).join('')
+    + (sel.type === 'text' ? '<button class="tb" data-x="edit">Edit</button>' : '')
+    + '<button class="tb del" data-x="del">Delete</button>';
+  bar.classList.add('show');
+}
+$('selbar').onclick = e => {
+  const b = e.target.closest('button'); if (!b || !sel) return;
+  if (b.dataset.c){ snapshot(); sel.color = b.dataset.c; store.set('dcolor', b.dataset.c); }
+  if (b.dataset.x === 'edit'){ let t = null; try { t = prompt('Text', sel.text); } catch(x){} if (t){ snapshot(); sel.text = t; } }
+  if (b.dataset.x === 'del'){ snapshot(); drawings = drawings.filter(d => d !== sel); sel = null; }
+  saveDrawings(); showSel(); dirty = true;
+};
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  if ((e.key === 'Delete' || e.key === 'Backspace') && sel){ snapshot(); drawings = drawings.filter(d => d !== sel); sel = null; saveDrawings(); showSel(); dirty = true; }
+  if (e.key === 'Escape'){ setTool(null); sel = null; showSel(); }
+  if ((e.metaKey || e.ctrlKey) && e.key === 'z' && hist.length){ drawings = JSON.parse(hist.pop()); sel = null; saveDrawings(); showSel(); dirty = true; }
+});
+$('drawBtn').onclick = () => {
+  const hidden = $('tools').classList.toggle('hide');
+  $('drawBtn').style.color = hidden ? '' : 'var(--acc)';
+  if (hidden) setTool(null); else renderTools();
+};
+renderTools();
+requestAnimationFrame(loop);
 
 load(); tickers();
 }
