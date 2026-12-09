@@ -29,6 +29,13 @@ header{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:
 #main,#rsi{position:relative}
 #rsi{height:110px;border-top:1px solid var(--line)}
 #rsi.hide{display:none}
+#tag{position:absolute;right:0;top:0;z-index:3;display:none;align-items:flex-start;gap:4px;pointer-events:none;transform:translateY(-11px)}
+#tag.show{display:flex}
+#tagSym{background:var(--up);color:#fff;font-size:11px;padding:3px 6px;border-radius:4px;line-height:16px}
+#tagBox{background:var(--up);color:#fff;border-radius:4px 0 0 4px;padding:2px 6px 3px;display:flex;flex-direction:column;font-size:11px;line-height:15px;font-variant-numeric:tabular-nums;box-sizing:border-box}
+#tagBox b{font-weight:600}
+#tagCd{opacity:.85}
+#tag.dn #tagSym,#tag.dn #tagBox{background:var(--dn)}
 #legend{position:absolute;top:6px;left:8px;z-index:3;font-size:12px;color:var(--dim);pointer-events:none;font-variant-numeric:tabular-nums}
 #legend b{color:var(--ink);font-weight:500}
 #msg{position:absolute;inset:0;display:none;place-items:center;text-align:center;padding:20px;color:var(--dim);z-index:4}
@@ -62,7 +69,7 @@ footer button{flex:1;background:none;border:0;color:var(--dim);padding:12px;font
   </header>
   <div class="bar" id="tfs"></div>
   <div id="charts">
-    <div id="main"><div id="legend"></div></div>
+    <div id="main"><div id="legend"></div><div id="tag"><span id="tagSym"></span><span id="tagBox"><b id="tagPx"></b><span id="tagCd"></span></span></div></div>
     <div id="rsi"></div>
     <div id="msg"></div>
   </div>
@@ -125,7 +132,8 @@ const base = {
   autoSize:true
 };
 const chart = LightweightCharts.createChart($('main'), base);
-const cs = chart.addCandlestickSeries({upColor:'#26a69a',downColor:'#ef5350',borderVisible:false,wickUpColor:'#26a69a',wickDownColor:'#ef5350'});
+const cs = chart.addCandlestickSeries({upColor:'#26a69a',downColor:'#ef5350',borderVisible:false,wickUpColor:'#26a69a',wickDownColor:'#ef5350',
+  lastValueVisible:false, priceLineStyle:LightweightCharts.LineStyle.Dotted, priceLineWidth:1});
 const vs = chart.addHistogramSeries({priceScaleId:'vol',priceFormat:{type:'volume'},lastValueVisible:false,priceLineVisible:false});
 chart.priceScale('vol').applyOptions({scaleMargins:{top:0.82,bottom:0}});
 const emaS = {};
@@ -370,6 +378,31 @@ $('openWl').onclick = () => { renderList(); $('sheet').classList.add('show'); };
 $('sheet').onclick = e => { if (e.target.id === 'sheet') $('sheet').classList.remove('show'); };
 $('sym').onclick = $('openWl').onclick;
 $('fit').onclick = () => chart.timeScale().setVisibleLogicalRange({from:candles.length-120, to:candles.length+3});
+
+/* ---------- last-price tag with candle countdown ---------- */
+function closeTime(c){            // seconds (UTC) when the candle closes
+  if (tf === '1M'){ const d = new Date(c.time*1000); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth()+1, 1)/1000; }
+  return c.time + tfSec(tf);
+}
+const p2 = n => String(n).padStart(2,'0');
+function countdown(s){
+  if (s <= 0) return '00:00';
+  const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60), x = Math.floor(s%60);
+  return d ? `${d}d ${p2(h)}h` : h ? `${p2(h)}:${p2(m)}:${p2(x)}` : `${p2(m)}:${p2(x)}`;
+}
+function updateTag(){
+  const c = candles[candles.length-1], tag = $('tag');
+  const y = c ? cs.priceToCoordinate(c.close) : null, H = $('main').clientHeight;
+  if (y == null || y < 0 || y > H){ tag.classList.remove('show'); return; }
+  $('tagSym').textContent = sym;
+  $('tagPx').textContent = fmt(c.close);
+  $('tagCd').textContent = countdown(closeTime(c) - Date.now()/1000);
+  $('tagBox').style.minWidth = chart.priceScale('right').width() + 'px';
+  tag.classList.toggle('dn', c.close < c.open);
+  tag.style.top = y + 'px';
+  tag.classList.add('show');
+}
+setInterval(updateTag, 250);
 
 load(); tickers();
 }
